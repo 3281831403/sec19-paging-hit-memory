@@ -1,6 +1,9 @@
 """分页配置选型。
 
 按样本量决定分桶粒度，再用一张稠密小表给出配置编号。
+
+五个配置编号可用 3 bit 表示，表体按 3 bit/格紧密打包，避免逐格占满一个
+字节带来的体积膨胀；分桶上限由序列化预算（176 字节）反推为 16。
 """
 
 from __future__ import annotations
@@ -9,9 +12,12 @@ import struct
 
 N_ACTIONS = 5
 _D = 2
-_SIDE_CAP = 24
+_SIDE_CAP = 16
 _MAGIC = b"SC11"
 _RANGE = struct.Struct("<" + "d" * (2 * _D))
+_BITS = 3
+_MASK = (1 << _BITS) - 1
+_HEAD = 6 + 8 * 2 * _D
 
 
 def _plan(count):
@@ -45,10 +51,48 @@ def _coords(key, side):
     return tuple(reversed(cells))
 
 
+def _pack(table):
+    """把每个取值 0..4 的格子按 3 bit 小端序打包。"""
+    acc = 0
+    bits = 0
+    out = bytearray()
+    for value in table:
+        acc |= int(value) << bits
+        bits += _BITS
+        while bits >= 8:
+            out.append(acc & 0xFF)
+            acc >>= 8
+            bits -= 8
+    if bits:
+        out.append(acc & 0xFF)
+    return bytes(out)
+
+
+def _unpack(data, cells):
+    out = []
+    pos = 0
+    for _ in range(cells):
+        byte_index = pos >> 3
+        shift = pos & 7
+        if shift + _BITS <= 8:
+            value = (data[byte_index] >> shift) & _MASK
+        else:
+            value = (data[byte_index] >> shift) | (
+                data[byte_index + 1] << (8 - shift)
+            )
+            value &= _MASK
+        out.append(value)
+        pos += _BITS
+    return out
+
+
 def fit(samples):
     rows = []
     for sample in samples:
-        rows.append(([float(x) for x in sample["f"]][:_D], int(sample["a"])))
+        action = int(sample["a"])
+        if not (0 <= action < N_ACTIONS):
+            raise ValueError("bad action code")
+        rows.append(([float(x) for x in sample["f"]][:_D], action))
     if rows:
         low = [min(row[0][j] for row in rows) for j in range(_D)]
         high = [max(row[0][j] for row in rows) for j in range(_D)]
@@ -104,27 +148,30 @@ def score(model, queries):
 def serialize(model):
     head = _MAGIC + bytes([_D, model["side"]])
     body = _RANGE.pack(*(list(model["low"]) + list(model["high"])))
-    return head + body + bytes(model["table"])
+    return head + body + _pack(model["table"])
 
 
 def deserialize(data):
     data = bytes(data)
-    if len(data) < 6 + 16 * _D or data[:4] != _MAGIC:
+    if len(data) < _HEAD or data[:4] != _MAGIC:
         raise ValueError("bad model bytes")
     dims = data[4]
     side = data[5]
-    if dims != _D or side < 2:
+    if dims != _D or side < 2 or side > _SIDE_CAP:
         raise ValueError("bad layout")
     cells = side ** _D
-    start = 6
-    end = start + 16 * _D
-    if len(data) != end + cells:
+    end = _HEAD
+    packed_len = (_BITS * cells + 7) // 8
+    if len(data) != end + packed_len:
         raise ValueError("bad length")
-    values = _RANGE.unpack(data[start:end])
+    values = _RANGE.unpack(data[6:end])
+    table = _unpack(data[end:], cells)
+    if any(not (0 <= value < N_ACTIONS) for value in table):
+        raise ValueError("bad action code")
     return {
         "low": list(values[:_D]),
         "high": list(values[_D:]),
         "side": side,
-        "table": list(data[end:]),
-        "default": 0,
+        "table": table,
+        "default": table[0] if table else 0,
     }
